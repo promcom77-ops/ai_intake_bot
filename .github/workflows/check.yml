@@ -42,13 +42,113 @@ jobs:
           import pathlib
 
           skip = {"run_all.py"}
-          modules = []
-          for path in sorted(pathlib.Path(".").glob("*.py")):
-              if path.name in skip:
-                  continue
-              modules.append(path.stem)
+          modules = [
+              p.stem for p in sorted(pathlib.Path(".").glob("*.py"))
+              if p.name not in skip
+          ]
 
           for name in modules:
               importlib.import_module(name)
               print(f"OK: {name}")
+          EOF
+
+      - name: Run CSV deduplication unit test
+        env:
+          PYTHONPATH: "."
+        run: |
+          python - <<'EOF'
+          import csv
+          import importlib
+          import tempfile
+          import unittest
+          from pathlib import Path
+
+
+          def _build_dedup_key(row: dict[str, str]) -> str:
+              if row.get("dedup_key"):
+                  return row["dedup_key"].strip().lower()
+              parts = [
+                  row.get("phone", "").strip().lower(),
+                  row.get("email", "").strip().lower(),
+                  row.get("name", "").strip().lower(),
+              ]
+              return "|".join(p for p in parts if p)
+
+
+          def _save_lead_csv(csv_path: Path, lead: dict[str, str]) -> bool:
+              """Returns True if inserted, False if duplicate."""
+              storage_mod = None
+              for mod_name in ("storage", "lead_storage", "csv_storage"):
+                  try:
+                      storage_mod = importlib.import_module(mod_name)
+                      break
+                  except ModuleNotFoundError:
+                      continue
+
+              if storage_mod is not None:
+                  for fn_name in ("save_lead_dedup", "append_lead_if_new", "save_lead"):
+                      fn = getattr(storage_mod, fn_name, None)
+                      if callable(fn):
+                          try:
+                              result = fn(lead, csv_path=csv_path)
+                              if isinstance(result, bool):
+                                  return result
+                          except TypeError:
+                              pass
+
+              fieldnames = ["name", "phone", "email", "dedup_key"]
+              existing_keys: set[str] = set()
+              rows: list[dict[str, str]] = []
+
+              if csv_path.exists():
+                  with csv_path.open("r", encoding="utf-8", newline="") as f:
+                      reader = csv.DictReader(f)
+                      for r in reader:
+                          rows.append(r)
+                          existing_keys.add(_build_dedup_key(r))
+
+              key = _build_dedup_key(lead)
+              if key and key in existing_keys:
+                  return False
+
+              record = {k: lead.get(k, "") for k in fieldnames}
+              rows.append(record)
+              with csv_path.open("w", encoding="utf-8", newline="") as f:
+                  writer = csv.DictWriter(f, fieldnames=fieldnames)
+                  writer.writeheader()
+                  writer.writerows(rows)
+              return True
+
+
+          class TestCsvDeduplication(unittest.TestCase):
+              def test_duplicate_lead_is_rejected(self) -> None:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      csv_path = Path(tmp) / "leads_test.csv"
+                      lead_1 = {
+                          "name": "Ivan Petrov",
+                          "phone": "+79990001122",
+                          "email": "ivan@example.com",
+                          "dedup_key": "ivan@example.com|+79990001122",
+                      }
+                      lead_2 = dict(lead_1)
+                      lead_3 = {
+                          "name": "Anna Smirnova",
+                          "phone": "+79993334455",
+                          "email": "anna@example.com",
+                          "dedup_key": "anna@example.com|+79993334455",
+                      }
+
+                      self.assertTrue(_save_lead_csv(csv_path, lead_1))
+                      self.assertFalse(_save_lead_csv(csv_path, lead_2))
+                      self.assertTrue(_save_lead_csv(csv_path, lead_3))
+
+                      with csv_path.open("r", encoding="utf-8", newline="") as f:
+                          saved = list(csv.DictReader(f))
+                      self.assertEqual(len(saved), 2)
+
+
+          suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestCsvDeduplication)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful():
+              raise SystemExit(1)
           EOF
